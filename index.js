@@ -1,20 +1,30 @@
 // ============================================================================
 // CLOUDFLARE WORKER: CORS PROXY PRIVADO + ADAPTADOR CESBO ASTRA & HLS/DASH
-// Acceso restringido exclusivamente a:
+// Cerrado exclusivamente para:
 //   - https://el20chinitdt.github.io
 //   - https://canalesenvivodeargentina.blogspot.com
+// Bloquea acceso directo, enlaces, iframes, otras webs, VLC/IPTV/curl y bots.
 // ============================================================================
 
 // ---------------------------------------------------------------------------
-// 0. RESTRICCIÓN POR DOMINIO (Allowlist)
+// 0. CONFIGURACIÓN DE SEGURIDAD Y RESTRICCIÓN POR DOMINIO
 // ---------------------------------------------------------------------------
 const DEFAULT_ALLOWED_ORIGINS = new Set([
   "https://el20chinitdt.github.io",
   "https://canalesenvivodeargentina.blogspot.com",
 ]);
 
-// Permite añadir o cambiar dominios vía variable de entorno ALLOWED_ORIGINS
-// (separados por coma) sin editar código; si no existe, usa los de arriba.
+// Exige cabeceras Fetch Metadata del navegador (Sec-Fetch-Mode / Dest / Site),
+// imposibles de falsificar desde JS en un navegador e ignoradas por VLC/curl/IPTV.
+const REQUIRE_BROWSER_METADATA = true;
+
+const ALLOWED_FETCH_MODES = new Set(["cors", "no-cors", "same-origin"]);
+const ALLOWED_FETCH_DESTS = new Set(["empty", "video", "audio", "track"]);
+const ALLOWED_FETCH_SITES = new Set(["cross-site", "same-site", "same-origin"]);
+
+const NON_BROWSER_UA_RE =
+  /\b(curl|wget|python|aiohttp|httpx|requests|urllib|go-http-client|node-fetch|undici|axios|postman|insomnia|httpie|aria2|vlc|libvlc|lavf|ffmpeg|ffprobe|mpv|libmpv|kodi|xbmc|tivimate|ott|exoplayer|dalvik|okhttp|stagefright|nsplayer|applecoremedia|cfnetwork)\b/i;
+
 function getAllowedOrigins(env) {
   if (env && env.ALLOWED_ORIGINS) {
     const list = env.ALLOWED_ORIGINS.split(",")
@@ -39,7 +49,7 @@ const PREFETCH_COUNT = 2;         // últimos N segmentos del media playlist a p
 // 2. IDENTIDAD DE NAVEGADOR COHERENTE (UA + Client Hints + Sec-Fetch-*)
 // ---------------------------------------------------------------------------
 
-// Versión mayor de Chrome (configurable con variable CHROME_MAJOR).
+// Versión mayor de Chrome (configurable vía variable CHROME_MAJOR en Cloudflare).
 // Desde Chrome 153 (8 sep 2026) Chrome lanza versión mayor cada 2 semanas.
 function currentChromeMajor(env) {
   const fromEnv = parseInt(env && env.CHROME_MAJOR, 10);
@@ -79,7 +89,7 @@ function chromeHintsFromUa(ua) {
   };
 }
 
-// La identidad del upstream viaja en /i/<id>/<url> para sobrevivir a rutas relativas
+// Identidad del upstream codificada en /i/<id>/<url> para preservarse en rutas relativas
 function encodeIdentity(id) {
   const json = JSON.stringify({ o: id.o || undefined, r: id.r || undefined, u: id.u || undefined });
   const bytes = new TextEncoder().encode(json);
@@ -112,43 +122,79 @@ function normalizeOrigin(value) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. AUTORIZACIÓN Y CABECERAS CORS PRIVADAS
+// 3. AUTORIZACIÓN ESTRICTA Y CABECERAS CORS PRIVADAS
 // ---------------------------------------------------------------------------
 function authorizeRequest(request, allowedOrigins) {
+  const deny = { allowed: false, corsOrigin: null, hasOriginHeader: false };
+
+  // 1) Exigir User-Agent de navegador real (bloquea VLC, curl, ffmpeg, TiviMate, bots)
+  const ua = request.headers.get("User-Agent") || "";
+  if (!ua || !/^Mozilla\/5\.0/.test(ua) || NON_BROWSER_UA_RE.test(ua)) {
+    return deny;
+  }
+
+  // 2) Exigir y validar Fetch Metadata del navegador (bloquea pestaña directa, links, iframes y herramientas externas)
+  const sfMode = (request.headers.get("Sec-Fetch-Mode") || "").toLowerCase();
+  const sfDest = (request.headers.get("Sec-Fetch-Dest") || "").toLowerCase();
+  const sfSite = (request.headers.get("Sec-Fetch-Site") || "").toLowerCase();
+
+  if (REQUIRE_BROWSER_METADATA && (!sfMode || !sfDest || !sfSite)) {
+    return deny;
+  }
+  if (sfMode && !ALLOWED_FETCH_MODES.has(sfMode)) return deny;
+  if (sfDest && !ALLOWED_FETCH_DESTS.has(sfDest)) return deny;
+  if (sfSite && !ALLOWED_FETCH_SITES.has(sfSite)) return deny;
+
+  // 3) Validar Origin y Referer contra la allowlist (sin contradicciones)
   const rawOrigin = request.headers.get("Origin");
   const rawReferer = request.headers.get("Referer");
 
-  // Peticiones CORS (fetch, XHR, OPTIONS preflight)
   if (rawOrigin !== null) {
     const origin = normalizeOrigin(rawOrigin);
     if (!origin || !allowedOrigins.has(origin)) {
-      return { allowed: false, corsOrigin: null, hasOriginHeader: false };
+      return deny;
+    }
+    // Si también viene Referer, debe coincidir con un origen permitido
+    if (rawReferer) {
+      const refOrigin = normalizeOrigin(rawReferer);
+      if (!refOrigin || !allowedOrigins.has(refOrigin)) {
+        return deny;
+      }
     }
     return { allowed: true, corsOrigin: origin, hasOriginHeader: true };
   }
 
-  // Peticiones sin Origin (por ejemplo <video src="..."> nativo en iOS/Safari)
+  // Sin Origin: jamás permitido en OPTIONS ni en modo cors
+  if (request.method === "OPTIONS" || sfMode === "cors") {
+    return deny;
+  }
+
+  // Solo permitido para <video src> / <audio src> nativos (no-cors) con Referer válido
   if (rawReferer) {
     const refOrigin = normalizeOrigin(rawReferer);
-    if (refOrigin && allowedOrigins.has(refOrigin)) {
+    if (
+      refOrigin &&
+      allowedOrigins.has(refOrigin) &&
+      (!sfDest || sfDest === "video" || sfDest === "audio" || sfDest === "track")
+    ) {
       return { allowed: true, corsOrigin: refOrigin, hasOriginHeader: false };
     }
   }
 
-  // Cualquier acceso externo, sin Origin/Referer válido o desde otro dominio -> 403
-  return { allowed: false, corsOrigin: null, hasOriginHeader: false };
+  return deny;
 }
 
 function buildCorsHeaders(request, corsOrigin, hasOriginHeader) {
   const reqHeaders = request.headers.get("Access-Control-Request-Headers");
   const h = {
     "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
-    // Refleja las cabeceras solicitadas para evitar fallos en preflight con Range + Credentials
     "Access-Control-Allow-Headers":
       reqHeaders || "Origin, Accept, Content-Type, Range, Authorization, X-Requested-With",
     "Access-Control-Expose-Headers":
       "Content-Length, Content-Range, Content-Type, Accept-Ranges, Date, Set-Cookie, X-Proxy-Cache",
-    "Vary": "Origin, Referer, Access-Control-Request-Headers",
+    "Cross-Origin-Resource-Policy": "cross-origin",
+    "X-Robots-Tag": "noindex, nofollow",
+    "Vary": "Origin, Referer, Access-Control-Request-Headers, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site",
   };
   if (corsOrigin) {
     h["Access-Control-Allow-Origin"] = corsOrigin;
@@ -159,7 +205,6 @@ function buildCorsHeaders(request, corsOrigin, hasOriginHeader) {
   return h;
 }
 
-// Cabeceras enviadas hacia el servidor de origen (stream)
 function buildUpstreamHeaders({ request, parsedTarget, ua, origin, referer, chromeMajor }) {
   const finalUa =
     ua ||
@@ -299,7 +344,6 @@ function patchDashManifest(text, { baseUrl, targetOrigin, manifestSearchParams, 
             }
           }
         } else {
-          // Reescribir rutas absolutas o URLs completas en atributos sin romper $Number$/$Time$
           const fixedAttrs = tagAttrs.replace(
             /\b(media|initialization|sourceURL|index|xlink:href)\s*=\s*(["'])([^"']+)\2/gi,
             (m, attr, quote, val) => {
@@ -489,26 +533,26 @@ export default {
     const reqUrl = new URL(request.url);
     const allowedOrigins = getAllowedOrigins(env);
     const auth = authorizeRequest(request, allowedOrigins);
-    const corsHeaders = buildCorsHeaders(request, auth.corsOrigin, auth.hasOriginHeader);
 
-    // Health checks para monitores de disponibilidad
-    if (reqUrl.pathname === "/ping" || reqUrl.pathname === "/heartbeat") {
-      return new Response("OK", { status: 200, headers: corsHeaders });
-    }
-
-    // Bloqueo privado: cualquier origen no autorizado o petición directa -> 403
+    // Bloqueo total desde el primer byte: nada se abre por fuera (ni /ping)
     if (!auth.allowed) {
-      return new Response("Acceso denegado: dominio no autorizado.", {
+      return new Response("Acceso denegado.", {
         status: 403,
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
           "Cache-Control": "no-store",
-          "Vary": "Origin, Referer",
+          "X-Robots-Tag": "noindex, nofollow",
+          "Vary": "Origin, Referer, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site",
         },
       });
     }
 
-    // Preflight CORS
+    const corsHeaders = buildCorsHeaders(request, auth.corsOrigin, auth.hasOriginHeader);
+
+    if (reqUrl.pathname === "/ping" || reqUrl.pathname === "/heartbeat") {
+      return new Response("OK", { status: 200, headers: corsHeaders });
+    }
+
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
