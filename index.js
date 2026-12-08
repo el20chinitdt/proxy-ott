@@ -1,33 +1,55 @@
 // ============================================================================
-// CLOUDFLARE WORKER: CORS PROXY + ADAPTADOR PARA CESBO ASTRA & HLS/DASH
-// Versión con caché mejorada y tolerancia a fallos del origen
+// CLOUDFLARE WORKER: CORS PROXY PRIVADO + ADAPTADOR CESBO ASTRA & HLS/DASH
+// Acceso restringido exclusivamente a:
+//   - https://el20chinitdt.github.io
+//   - https://canalesenvivodeargentina.blogspot.com
 // ============================================================================
 
 // ---------------------------------------------------------------------------
-// CONFIGURACIÓN DE CACHÉ / RESILIENCIA (ajusta a la duración de tus segmentos)
+// 0. RESTRICCIÓN POR DOMINIO (Allowlist)
 // ---------------------------------------------------------------------------
-const SEGMENT_TTL_S = 60;       // vida de un segmento en el edge (debe ser > ventana del playlist)
-const MANIFEST_TTL_S = 1;       // micro-caché del manifiesto live (≤ 1/2 duración de segmento)
-const STALE_MAX_MS = 30000;     // cuánto tiempo servir el último manifiesto bueno si el origen cae
+const DEFAULT_ALLOWED_ORIGINS = new Set([
+  "https://el20chinitdt.github.io",
+  "https://canalesenvivodeargentina.blogspot.com",
+]);
+
+// Permite añadir o cambiar dominios vía variable de entorno ALLOWED_ORIGINS
+// (separados por coma) sin editar código; si no existe, usa los de arriba.
+function getAllowedOrigins(env) {
+  if (env && env.ALLOWED_ORIGINS) {
+    const list = env.ALLOWED_ORIGINS.split(",")
+      .map((s) => normalizeOrigin(s.trim()))
+      .filter(Boolean);
+    if (list.length > 0) return new Set(list);
+  }
+  return DEFAULT_ALLOWED_ORIGINS;
+}
+
+// ---------------------------------------------------------------------------
+// 1. CONFIGURACIÓN DE CACHÉ Y RESILIENCIA (ajusta a la duración de segmentos)
+// ---------------------------------------------------------------------------
+const SEGMENT_TTL_S = 60;         // vida de un segmento en el edge (> ventana del playlist)
+const MANIFEST_TTL_S = 1;         // micro-caché del manifiesto live (<= 1/2 duración del segmento)
+const STALE_MAX_MS = 30000;       // tiempo máximo sirviendo último manifiesto bueno si cae el origen
 const UPSTREAM_TIMEOUT_MS = 6000; // ms máximos para recibir cabeceras del origen
-const UPSTREAM_RETRIES = 2;     // reintentos ante 5xx / timeout / (404 en segmentos)
-const PREFETCH_COUNT = 2;       // últimos N segmentos del manifiesto que se precalientan (0 = off)
+const UPSTREAM_RETRIES = 2;       // reintentos ante 5xx / timeout / (404 en segmentos)
+const PREFETCH_COUNT = 2;         // últimos N segmentos del media playlist a precalentar (0 = off)
 
-// 1. Identidad de navegador COHERENTE (UA + Client Hints + Sec-Fetch-*)
+// ---------------------------------------------------------------------------
+// 2. IDENTIDAD DE NAVEGADOR COHERENTE (UA + Client Hints + Sec-Fetch-*)
+// ---------------------------------------------------------------------------
 
-// Versión mayor de Chrome. Lo correcto es fijarla con la variable CHROME_MAJOR del Worker
-// (consulta chromereleases.googleblog.com). Si no existe, se estima desde Chrome 149
-// (estable ~2 jun 2026) con ciclos de 4 semanas y 1 versión de margen.
+// Versión mayor de Chrome (configurable con variable CHROME_MAJOR).
+// Desde Chrome 153 (8 sep 2026) Chrome lanza versión mayor cada 2 semanas.
 function currentChromeMajor(env) {
   const fromEnv = parseInt(env && env.CHROME_MAJOR, 10);
   if (fromEnv > 0) return fromEnv;
-  const anchor = Date.UTC(2026, 5, 2);
-  const cycles = Math.max(0, Math.floor((Date.now() - anchor) / (28 * 24 * 60 * 60 * 1000)));
-  return 149 + Math.max(0, cycles - 1);
+  const anchor = Date.UTC(2026, 8, 8); // 8 sep 2026 -> Chrome 153
+  const cycles = Math.max(0, Math.floor((Date.now() - anchor) / (14 * 24 * 60 * 60 * 1000)));
+  return 153 + Math.max(0, cycles - 1);
 }
 
-// Algoritmo de Chromium para sec-ch-ua: la marca "GREASE", su versión y el ORDEN de
-// las tres marcas cambian con la versión mayor (no es un texto fijo).
+// Algoritmo GREASE de Chromium para sec-ch-ua
 function chromeBrandList(major) {
   const chars = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
   const versions = ["8", "99", "24"];
@@ -41,7 +63,6 @@ function chromeBrandList(major) {
   return list.join(", ");
 }
 
-// Client Hints derivados del UA que realmente se envía (null si no es Chrome "puro")
 function chromeHintsFromUa(ua) {
   const m = ua.match(/Chrome\/(\d+)/);
   if (!m || /Edg\/|OPR\/|Firefox\//.test(ua)) return null;
@@ -58,8 +79,7 @@ function chromeHintsFromUa(ua) {
   };
 }
 
-// La identidad (origin/referer/ua) viaja en la RUTA de las URLs reescritas: /i/<id>/<url>.
-// En la query se perdía: al resolver URLs relativas (p. ej. DASH BaseURL) la query se descarta.
+// La identidad del upstream viaja en /i/<id>/<url> para sobrevivir a rutas relativas
 function encodeIdentity(id) {
   const json = JSON.stringify({ o: id.o || undefined, r: id.r || undefined, u: id.u || undefined });
   const bytes = new TextEncoder().encode(json);
@@ -80,15 +100,69 @@ function decodeIdentity(str) {
   }
 }
 
-// Un navegador envía como Origin solo esquema+host+puerto (sin ruta ni "/" final)
 function normalizeOrigin(value) {
-  if (!value) return null;
-  try { return new URL(value).origin; } catch (_) { return value; }
+  if (!value || value === "null") return null;
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return u.origin;
+  } catch (_) {
+    return null;
+  }
 }
 
-// Cabeceras upstream: cada una existe solo si un cliente real con ese UA la enviaría.
+// ---------------------------------------------------------------------------
+// 3. AUTORIZACIÓN Y CABECERAS CORS PRIVADAS
+// ---------------------------------------------------------------------------
+function authorizeRequest(request, allowedOrigins) {
+  const rawOrigin = request.headers.get("Origin");
+  const rawReferer = request.headers.get("Referer");
+
+  // Peticiones CORS (fetch, XHR, OPTIONS preflight)
+  if (rawOrigin !== null) {
+    const origin = normalizeOrigin(rawOrigin);
+    if (!origin || !allowedOrigins.has(origin)) {
+      return { allowed: false, corsOrigin: null, hasOriginHeader: false };
+    }
+    return { allowed: true, corsOrigin: origin, hasOriginHeader: true };
+  }
+
+  // Peticiones sin Origin (por ejemplo <video src="..."> nativo en iOS/Safari)
+  if (rawReferer) {
+    const refOrigin = normalizeOrigin(rawReferer);
+    if (refOrigin && allowedOrigins.has(refOrigin)) {
+      return { allowed: true, corsOrigin: refOrigin, hasOriginHeader: false };
+    }
+  }
+
+  // Cualquier acceso externo, sin Origin/Referer válido o desde otro dominio -> 403
+  return { allowed: false, corsOrigin: null, hasOriginHeader: false };
+}
+
+function buildCorsHeaders(request, corsOrigin, hasOriginHeader) {
+  const reqHeaders = request.headers.get("Access-Control-Request-Headers");
+  const h = {
+    "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
+    // Refleja las cabeceras solicitadas para evitar fallos en preflight con Range + Credentials
+    "Access-Control-Allow-Headers":
+      reqHeaders || "Origin, Accept, Content-Type, Range, Authorization, X-Requested-With",
+    "Access-Control-Expose-Headers":
+      "Content-Length, Content-Range, Content-Type, Accept-Ranges, Date, Set-Cookie, X-Proxy-Cache",
+    "Vary": "Origin, Referer, Access-Control-Request-Headers",
+  };
+  if (corsOrigin) {
+    h["Access-Control-Allow-Origin"] = corsOrigin;
+    if (hasOriginHeader) {
+      h["Access-Control-Allow-Credentials"] = "true";
+    }
+  }
+  return h;
+}
+
+// Cabeceras enviadas hacia el servidor de origen (stream)
 function buildUpstreamHeaders({ request, parsedTarget, ua, origin, referer, chromeMajor }) {
-  const finalUa = ua ||
+  const finalUa =
+    ua ||
     `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
 
   const h = new Headers();
@@ -97,8 +171,6 @@ function buildUpstreamHeaders({ request, parsedTarget, ua, origin, referer, chro
 
   const isBrowser = /^Mozilla\/5\.0/.test(finalUa);
 
-  // Navegador: Origin/Referer por defecto = el propio destino. Reproductor (VLC, ExoPlayer,
-  // Lavf...): no manda Origin ni Referer, salvo que se pidan explícitamente.
   if (origin || referer || isBrowser) {
     const effOrigin = origin || parsedTarget.origin;
     h.set("Origin", effOrigin);
@@ -108,8 +180,6 @@ function buildUpstreamHeaders({ request, parsedTarget, ua, origin, referer, chro
   if (isBrowser) {
     h.set("Accept-Language", "es-ES,es;q=0.9,en;q=0.8");
 
-    // Chrome solo manda Sec-Fetch-* y Client Hints a destinos HTTPS. Con http://IP:puerto
-    // (típico de Astra) enviarlos delata que la petición no viene de un navegador real.
     if (parsedTarget.protocol === "https:") {
       const effOrigin = origin || parsedTarget.origin;
       h.set("Sec-Fetch-Site", effOrigin === parsedTarget.origin ? "same-origin" : "cross-site");
@@ -130,9 +200,21 @@ function buildUpstreamHeaders({ request, parsedTarget, ua, origin, referer, chro
   return h;
 }
 
-// 2. Adaptador y saneador de manifiestos HLS emitidos por Cesbo Astra
+// ---------------------------------------------------------------------------
+// 4. ADAPTADORES HLS (CESBO ASTRA + LL-HLS + fMP4) Y MPEG-DASH (.mpd)
+// ---------------------------------------------------------------------------
+function shouldProxyUri(uri) {
+  const trimmed = uri.trim();
+  if (!trimmed) return false;
+  return !/^(?:data|skd|blob|urn|javascript):/i.test(trimmed);
+}
+
 function patchAstraHlsManifest(text, makeProxied) {
-  let patched = text.replace(/URI="([^"]+)"/g, (m, uri) => `URI="${makeProxied(uri)}"`);
+  const normalized = text.replace(/\r\n?/g, "\n");
+
+  const patched = normalized.replace(/URI="([^"]+)"/g, (m, uri) =>
+    shouldProxyUri(uri) ? `URI="${makeProxied(uri)}"` : m
+  );
 
   const lines = patched.split("\n");
   const processedLines = [];
@@ -149,17 +231,13 @@ function patchAstraHlsManifest(text, makeProxied) {
       if (/mp4a\.6[9b]/i.test(trimmed)) {
         line = line.replace(/mp4a\.6[9b]/gi, "mp4a.40.2");
       }
-    }
-
-    if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
-      if (!trimmed.includes("CODECS=")) {
+    } else if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
+      if (!/CODECS=/i.test(trimmed)) {
         line = `${trimmed},CODECS="avc1.4d401f,mp4a.40.2"`;
       } else {
         line = line.replace(/mp4a\.6[9b]/gi, "mp4a.40.2");
       }
-    }
-
-    if (!trimmed.startsWith("#")) {
+    } else if (!trimmed.startsWith("#") && shouldProxyUri(trimmed)) {
       line = makeProxied(trimmed);
     }
 
@@ -169,17 +247,15 @@ function patchAstraHlsManifest(text, makeProxied) {
   return processedLines.join("\n");
 }
 
-// Adaptador de <BaseURL> en manifiestos MPEG-DASH (.mpd):
-// soporta etiquetas vacías (<BaseURL/>, <BaseURL></BaseURL>), atributos y múltiples
-// ocurrencias anidadas (<MPD>, <Period>, <AdaptationSet>, <Representation>, etc.).
-function patchDashManifest(text, { baseUrl, manifestSearchParams, proxyPrefix }) {
+function patchDashManifest(text, { baseUrl, targetOrigin, manifestSearchParams, proxyPrefix }) {
   const escapeXml = (s) => s.replace(/&/g, "&amp;");
   const decodeXml = (s) => s.replace(/&amp;/g, "&");
 
   const stack = [];
   let mpdHasDirectBaseUrl = false;
 
-  const xmlTokenRe = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<BaseURL\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)\/>|<BaseURL\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/BaseURL>|<(\/?)([A-Za-z_][\w:.-]*)((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(\/?)>/gi;
+  const xmlTokenRe =
+    /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<BaseURL\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)\/>|<BaseURL\b((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/BaseURL>|<(\/?)([A-Za-z_][\w:.-]*)((?:[^>"'/]|\/(?!>)|"[^"]*"|'[^']*')*)(\/?)>/gi;
 
   let patched = text.replace(
     xmlTokenRe,
@@ -222,14 +298,37 @@ function patchDashManifest(text, { baseUrl, manifestSearchParams, proxyPrefix })
               break;
             }
           }
-        } else if (!selfClose) {
-          const parentEffective = stack.length ? stack[stack.length - 1].effectiveBase : baseUrl;
-          stack.push({
-            tagLower,
-            parentBase: parentEffective,
-            effectiveBase: parentEffective,
-            hasDirectBaseUrl: false,
-          });
+        } else {
+          // Reescribir rutas absolutas o URLs completas en atributos sin romper $Number$/$Time$
+          const fixedAttrs = tagAttrs.replace(
+            /\b(media|initialization|sourceURL|index|xlink:href)\s*=\s*(["'])([^"']+)\2/gi,
+            (m, attr, quote, val) => {
+              const decodedVal = decodeXml(val.trim());
+              if (/^https?:\/\//i.test(decodedVal)) {
+                return `${attr}=${quote}${escapeXml(`${proxyPrefix}${decodedVal}`)}${quote}`;
+              }
+              if (decodedVal.startsWith("/") && !decodedVal.startsWith("//")) {
+                return `${attr}=${quote}${escapeXml(`${proxyPrefix}${targetOrigin}${decodedVal}`)}${quote}`;
+              }
+              if (decodedVal.startsWith("//")) {
+                const proto = targetOrigin.startsWith("https:") ? "https:" : "http:";
+                return `${attr}=${quote}${escapeXml(`${proxyPrefix}${proto}${decodedVal}`)}${quote}`;
+              }
+              return m;
+            }
+          );
+
+          if (!selfClose) {
+            const parentEffective = stack.length ? stack[stack.length - 1].effectiveBase : baseUrl;
+            stack.push({
+              tagLower,
+              parentBase: parentEffective,
+              effectiveBase: parentEffective,
+              hasDirectBaseUrl: false,
+            });
+          }
+
+          return `<${tagName}${fixedAttrs}${selfClose}>`;
         }
         return full;
       }
@@ -250,11 +349,40 @@ function patchDashManifest(text, { baseUrl, manifestSearchParams, proxyPrefix })
 }
 
 // ---------------------------------------------------------------------------
-// 3. Utilidades de caché y resiliencia
+// 5. SEGURIDAD (SSRF), CLASIFICACIÓN, CACHÉ Y REINTENTOS
 // ---------------------------------------------------------------------------
+function isBlockedHost(hostname) {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h === "0.0.0.0" ||
+    h === "::1" ||
+    /^fe[89ab][0-9a-f]:/i.test(h) ||
+    /^f[cd][0-9a-f]{2}:/i.test(h) ||
+    /^::ffff:/i.test(h)
+  ) {
+    return true;
+  }
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const [, a, b] = m.map(Number);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
-// Quita origin/referer/ua/user-agent de la URL destino (con o sin "?" / "&" delante)
-// para que la clave de caché sea idéntica pidan lo que pidan los clientes.
 function stripControlParams(url) {
   return url
     .replace(/([?&])(?:origin|referer|ua|user-agent)=[^&]*/gi, (_, sep) => (sep === "?" ? "?" : ""))
@@ -262,31 +390,28 @@ function stripControlParams(url) {
     .replace(/\?$/, "");
 }
 
-// Stream MPEG-TS continuo de Astra: UNA sola componente tras /play/ (ej. /play/a001).
-// Los segmentos HLS (/play/a001/123.ts) y los manifiestos NO entran aquí.
 function isContinuousTs(path) {
   return /\/play\/[^/]+\/?$/.test(path);
 }
 
+const SEGMENT_EXT_RE =
+  /\.(ts|m4s|mp4|m4a|m4v|cmfv|cmfa|cmft|aac|mp3|ac3|ec3|vtt|webvtt|key)$/i;
+
 function classify(path) {
-  if (path.endsWith(".m3u8") || path.endsWith(".mpd")) return "manifest";
+  if (path.endsWith(".m3u8") || path.endsWith(".m3u") || path.endsWith(".mpd")) return "manifest";
   if (isContinuousTs(path)) return "stream";
-  if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".aac")) return "segment";
+  if (SEGMENT_EXT_RE.test(path)) return "segment";
   return "other";
 }
 
-// Opciones de caché del edge de Cloudflare según el tipo de recurso
 function cfOptions(kind) {
   if (kind === "segment") {
     return {
       cacheEverything: true,
-      // Los segmentos son inmutables. 404/5xx NO se cachean (en live un 404 suele
-      // significar "aún no existe" y debe poder reintentarse al instante).
       cacheTtlByStatus: { "200-299": SEGMENT_TTL_S, "404": -1, "500-599": -1 },
     };
   }
   if (kind === "manifest") {
-    // Micro-caché: N espectadores -> 1 petición/seg al origen por datacenter.
     return {
       cacheEverything: true,
       cacheTtlByStatus: { "200-299": MANIFEST_TTL_S, "404": -1, "500-599": -1 },
@@ -295,13 +420,31 @@ function cfOptions(kind) {
   return { cacheEverything: false };
 }
 
-// IP directa -> wildcard DNS (Cloudflare bloquea fetch a IPs)
 function toFetchUrl(urlStr) {
-  const host = new URL(urlStr).hostname;
-  return /^(\d{1,3}\.){3}\d{1,3}$/.test(host) ? urlStr.replace(host, `${host}.sslip.io`) : urlStr;
+  const u = new URL(urlStr);
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(u.hostname)) {
+    u.hostname = `${u.hostname}.sslip.io`;
+    return u.href;
+  }
+  return urlStr;
 }
 
-// fetch con timeout (solo hasta recibir cabeceras) y reintentos con backoff
+function restoreIpFromFetchUrl(resUrl, fallbackUrl) {
+  try {
+    const finalU = new URL(resUrl);
+    if (finalU.hostname.endsWith(".sslip.io")) {
+      const stripped = finalU.hostname.slice(0, -".sslip.io".length);
+      if (/^(\d{1,3}\.){3}\d{1,3}$/.test(stripped)) {
+        finalU.hostname = stripped;
+        return finalU;
+      }
+    }
+    return finalU;
+  } catch (_) {
+    return fallbackUrl;
+  }
+}
+
 async function fetchWithRetry(url, options, { retry404 = false } = {}) {
   const canRetry = options.method === "GET" || options.method === "HEAD";
   const max = canRetry ? UPSTREAM_RETRIES : 0;
@@ -312,7 +455,7 @@ async function fetchWithRetry(url, options, { retry404 = false } = {}) {
     const timer = setTimeout(() => ctrl.abort(), UPSTREAM_TIMEOUT_MS);
     try {
       const res = await fetch(url, { ...options, signal: ctrl.signal });
-      clearTimeout(timer); // el cuerpo ya puede fluir sin que el timeout lo corte
+      clearTimeout(timer);
       const bad = res.status >= 500 || (retry404 && res.status === 404);
       if (!bad || i === max) return res;
       res.body?.cancel();
@@ -321,27 +464,54 @@ async function fetchWithRetry(url, options, { retry404 = false } = {}) {
       lastErr = err;
       if (i === max) throw err;
     }
-    await new Promise((r) => setTimeout(r, 200 * (i + 1)));
+    const jitter = Math.floor(Math.random() * 80);
+    await new Promise((r) => setTimeout(r, 200 * (i + 1) + jitter));
   }
   throw lastErr;
 }
 
+const STRIP_REWRITTEN_HEADERS = [
+  "content-length",
+  "content-encoding",
+  "transfer-encoding",
+  "etag",
+  "content-security-policy",
+  "content-security-policy-report-only",
+  "x-frame-options",
+  "clear-site-data",
+];
+
+// ---------------------------------------------------------------------------
+// 6. ENTRYPOINT PRINCIPAL
+// ---------------------------------------------------------------------------
 export default {
   async fetch(request, env, ctx) {
-    const reqOrigin = request.headers.get("Origin");
-    const hasExplicitOrigin = Boolean(reqOrigin && reqOrigin !== "null");
+    const reqUrl = new URL(request.url);
+    const allowedOrigins = getAllowedOrigins(env);
+    const auth = authorizeRequest(request, allowedOrigins);
+    const corsHeaders = buildCorsHeaders(request, auth.corsOrigin, auth.hasOriginHeader);
 
-    const corsHeaders = {
-      "Access-Control-Allow-Origin": hasExplicitOrigin ? reqOrigin : "*",
-      "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
-      "Access-Control-Allow-Headers": "*",
-      ...(hasExplicitOrigin ? { "Access-Control-Allow-Credentials": "true" } : {}),
-      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Type, Accept-Ranges, Date, Set-Cookie, X-Proxy-Cache",
-      "Vary": "Origin",
-    };
+    // Health checks para monitores de disponibilidad
+    if (reqUrl.pathname === "/ping" || reqUrl.pathname === "/heartbeat") {
+      return new Response("OK", { status: 200, headers: corsHeaders });
+    }
 
+    // Bloqueo privado: cualquier origen no autorizado o petición directa -> 403
+    if (!auth.allowed) {
+      return new Response("Acceso denegado: dominio no autorizado.", {
+        status: 403,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Vary": "Origin, Referer",
+        },
+      });
+    }
+
+    // Preflight CORS
     if (request.method === "OPTIONS") {
       return new Response(null, {
+        status: 204,
         headers: {
           ...corsHeaders,
           "Access-Control-Max-Age": "86400",
@@ -350,15 +520,9 @@ export default {
     }
 
     try {
-      const reqUrl = new URL(request.url);
-
-      if (reqUrl.pathname === "/ping" || reqUrl.pathname === "/heartbeat") {
-        return new Response("OK", { status: 200, headers: corsHeaders });
-      }
-
       // 1+2. IDENTIDAD (origin/referer/ua) Y URL DESTINO
-      // Entradas aceptadas:
-      //   /i/<identidad>/<url>              (las generan los manifiestos reescritos)
+      // Formatos aceptados:
+      //   /i/<identidad>/<url>
       //   /p/<url>?origin=&referer=&ua=
       //   /?url=<url>&origin=&referer=&ua=
       let identity;
@@ -367,22 +531,34 @@ export default {
 
       if (idMatch) {
         identity = decodeIdentity(idMatch[1]);
-        targetUrl = (idMatch[2] + reqUrl.search).replace(/^(https?):\/+([^\/])/i, "$1://$2");
+        targetUrl = (idMatch[2] + reqUrl.search).replace(/^(https?):\/+([^/])/i, "$1://$2");
+        if (/^https?%3A/i.test(targetUrl)) {
+          try { targetUrl = decodeURIComponent(targetUrl); } catch (_) {}
+        }
       } else {
         const sp = reqUrl.searchParams;
-        identity = { o: sp.get("origin"), r: sp.get("referer"), u: sp.get("ua") || sp.get("user-agent") };
+        identity = {
+          o: sp.get("origin"),
+          r: sp.get("referer"),
+          u: sp.get("ua") || sp.get("user-agent"),
+        };
 
         if (reqUrl.pathname.startsWith("/p/")) {
           targetUrl = reqUrl.pathname.substring(3) + reqUrl.search;
-          // Corrección de barras duplicadas o reducidas
-          targetUrl = targetUrl.replace(/^(https?):\/+([^\/])/i, "$1://$2");
+          targetUrl = targetUrl.replace(/^(https?):\/+([^/])/i, "$1://$2");
+          if (/^https?%3A/i.test(targetUrl)) {
+            try { targetUrl = decodeURIComponent(targetUrl); } catch (_) {}
+          }
+          targetUrl = stripControlParams(targetUrl);
         } else {
-          const rawUrl = request.url;
-          const urlMatches = rawUrl.match(/[?&]url=(.+)$/);
-          targetUrl = urlMatches ? urlMatches[1] : sp.get("url");
+          const rawMatch = request.url.match(/[?&]url=([^#]*)/i);
+          if (rawMatch && /^https?%3A/i.test(rawMatch[1])) {
+            targetUrl = sp.get("url") || "";
+          } else {
+            targetUrl = rawMatch ? rawMatch[1] : sp.get("url") || "";
+            if (targetUrl) targetUrl = stripControlParams(targetUrl);
+          }
         }
-        // Los parámetros de control no deben llegar al origen ni a la clave de caché
-        if (targetUrl) targetUrl = stripControlParams(targetUrl);
       }
 
       if (!targetUrl) {
@@ -392,25 +568,27 @@ export default {
         });
       }
 
-      const customOrigin = normalizeOrigin(identity.o);
-      const customReferer = identity.r || null;
-      const customUa = identity.u || null;
-
-      try {
-        if (targetUrl.includes("%3A") || targetUrl.includes("%2F")) {
-          targetUrl = decodeURIComponent(targetUrl);
+      if (!/^https?:\/\//i.test(targetUrl)) {
+        if (/^[a-z][a-z0-9+.-]*:/i.test(targetUrl)) {
+          return new Response("Protocolo no permitido", { status: 400, headers: corsHeaders });
         }
-      } catch (_) {}
-
-      if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
         targetUrl = "https://" + targetUrl.replace(/^\/+/, "");
       }
 
       const parsedTarget = new URL(targetUrl);
-      const fetchUrl = toFetchUrl(targetUrl);
+      if (parsedTarget.protocol !== "http:" && parsedTarget.protocol !== "https:") {
+        return new Response("Protocolo no permitido", { status: 400, headers: corsHeaders });
+      }
+      if (isBlockedHost(parsedTarget.hostname)) {
+        return new Response("Host de destino no permitido", { status: 403, headers: corsHeaders });
+      }
 
-      // 3. CABECERAS UPSTREAM (coherentes con el UA; sin Host: Cloudflare no permite
-      //    fijar un Host distinto al del destino, así que esa línea no hacía nada)
+      const customOrigin = normalizeOrigin(identity.o);
+      const customReferer = identity.r || null;
+      const customUa = identity.u || null;
+      const fetchUrl = toFetchUrl(parsedTarget.href);
+
+      // 3. CABECERAS UPSTREAM
       const upstreamHeaders = buildUpstreamHeaders({
         request,
         parsedTarget,
@@ -424,10 +602,13 @@ export default {
       const cleanTarget = parsedTarget.pathname.toLowerCase();
       const kind = classify(cleanTarget);
 
-      // Clave sintética dentro del mismo origen del Worker para caches.default.
-      // OJO: la Cache API no funciona en *.workers.dev; necesita dominio propio/ruta.
+      const hasIdentity = Boolean(customOrigin || customReferer || customUa);
+      const proxyPrefix = hasIdentity
+        ? `${reqUrl.origin}/i/${encodeIdentity({ o: customOrigin, r: customReferer, u: customUa })}/`
+        : `${reqUrl.origin}/p/`;
+
       const staleKey = new Request(
-        new URL(`/__stale/${encodeURIComponent(fetchUrl)}`, reqUrl.origin).href
+        new URL(`/__stale/${encodeURIComponent(proxyPrefix + fetchUrl)}`, reqUrl.origin).href
       );
 
       const fetchOptions = {
@@ -445,11 +626,10 @@ export default {
       try {
         res = await fetchWithRetry(fetchUrl, fetchOptions, { retry404: kind === "segment" });
       } catch (_) {
-        res = null; // timeout / error de red tras agotar reintentos
+        res = null;
       }
 
-      // Origen caído: servimos el último manifiesto bueno (si es reciente) para que
-      // el reproductor siga consumiendo su buffer mientras el origen se recupera.
+      // Fallback Stale-if-Error si el origen cae
       if ((!res || res.status >= 500) && request.method === "GET") {
         const stale = await caches.default.match(staleKey);
         if (stale) {
@@ -458,7 +638,6 @@ export default {
             res?.body?.cancel();
             const h = new Headers(stale.headers);
             for (const [k, v] of Object.entries(corsHeaders)) h.set(k, v);
-            if (!hasExplicitOrigin) h.delete("Access-Control-Allow-Credentials");
             h.set("Cache-Control", "no-cache, no-store, must-revalidate");
             h.set("X-Proxy-Cache", "STALE");
             return new Response(stale.body, { status: 200, headers: h });
@@ -475,12 +654,9 @@ export default {
 
       if (request.method === "HEAD") {
         const headHeaders = new Headers(res.headers);
-        for (const [k, v] of Object.entries(corsHeaders)) {
-          headHeaders.set(k, v);
-        }
-        if (!hasExplicitOrigin) {
-          headHeaders.delete("Access-Control-Allow-Credentials");
-        }
+        headHeaders.delete("content-security-policy");
+        headHeaders.delete("x-frame-options");
+        for (const [k, v] of Object.entries(corsHeaders)) headHeaders.set(k, v);
         return new Response(null, { status: res.status, headers: headHeaders });
       }
 
@@ -492,15 +668,11 @@ export default {
         });
       }
 
-      // 5. HELPERS PARA RECONSTRUIR URLs RELATIVAS A TRAVÉS DEL PROXY
-      const baseUrl = new URL("./", parsedTarget).href;
-      const hasIdentity = customOrigin || customReferer || customUa;
-      const proxyPrefix = hasIdentity
-        ? `${reqUrl.origin}/i/${encodeIdentity({ o: customOrigin, r: customReferer, u: customUa })}/`
-        : `${reqUrl.origin}/p/`;
-      const manifestSearchParams = parsedTarget.search;
+      // 5. RESOLUCIÓN POST-REDIRECCIÓN PARA RUTAS RELATIVAS DE MANIFIESTOS
+      const finalTarget = res.url ? restoreIpFromFetchUrl(res.url, parsedTarget) : parsedTarget;
+      const baseUrl = new URL("./", finalTarget).href;
+      const manifestSearchParams = finalTarget.search || parsedTarget.search;
 
-      // URL real (upstream) de una línea/URI del manifiesto
       function resolveUpstream(pathOrUrl) {
         const resolved = new URL(pathOrUrl.trim(), baseUrl);
         if (!resolved.search && manifestSearchParams) {
@@ -520,7 +692,6 @@ export default {
         }
       }
 
-      // Guarda el último manifiesto bueno (ya reescrito) para el fallback stale-if-error
       function rememberManifest(text, contentType) {
         ctx.waitUntil(
           caches.default
@@ -538,15 +709,23 @@ export default {
         );
       }
 
-      // Precalienta en el edge los últimos segmentos del manifiesto, de modo que
-      // incluso el primer espectador los reciba desde caché.
       function prefetchSegments(manifestText) {
         if (!PREFETCH_COUNT) return;
+        if (/#EXT-X-STREAM-INF:/i.test(manifestText) || !/#EXTINF:/i.test(manifestText)) {
+          return;
+        }
+
         const uris = manifestText
+          .replace(/\r\n?/g, "\n")
           .split("\n")
           .map((l) => l.trim())
-          .filter((l) => l && !l.startsWith("#") && !/\.(m3u8|mpd)(\?|$)/i.test(l))
+          .filter((l) => l && !l.startsWith("#") && !/\.(m3u8|m3u|mpd)(\?|$)/i.test(l) && shouldProxyUri(l))
           .slice(-PREFETCH_COUNT);
+
+        const mapMatch = manifestText.match(/#EXT-X-MAP:[^\n]*URI="([^"]+)"/i);
+        if (mapMatch && shouldProxyUri(mapMatch[1])) {
+          uris.unshift(mapMatch[1]);
+        }
 
         const prefetchHeaders = new Headers(upstreamHeaders);
         prefetchHeaders.delete("range");
@@ -560,7 +739,6 @@ export default {
                 redirect: "follow",
                 cf: cfOptions("segment"),
               })
-                // Hay que CONSUMIR el cuerpo para que el edge complete el guardado en caché
                 .then((r) => (r.ok ? r.arrayBuffer() : r.body?.cancel()))
                 .catch(() => {})
             );
@@ -568,14 +746,26 @@ export default {
         }
       }
 
-      // 6. DETECCIÓN DE CONTENIDO
+      // 6. DETECCIÓN DE CONTENIDO Y RESPUESTA
       const rawContentType = (res.headers.get("content-type") || "").toLowerCase();
+      const finalCleanPath = finalTarget.pathname.toLowerCase();
 
-      let isHls = cleanTarget.endsWith(".m3u8") || rawContentType.includes("mpegurl");
-      let isDash = cleanTarget.endsWith(".mpd") || rawContentType.includes("dash+xml");
+      let isHls =
+        finalCleanPath.endsWith(".m3u8") ||
+        finalCleanPath.endsWith(".m3u") ||
+        rawContentType.includes("mpegurl");
+      let isDash =
+        finalCleanPath.endsWith(".mpd") || rawContentType.includes("dash+xml");
 
       let responseText = null;
-      if (!isHls && !isDash && (rawContentType.includes("xml") || rawContentType.includes("text") || cleanTarget.includes("manifest"))) {
+      if (
+        !isHls &&
+        !isDash &&
+        (rawContentType.includes("xml") ||
+          rawContentType.includes("text") ||
+          finalCleanPath.includes("manifest") ||
+          finalCleanPath.includes("playlist"))
+      ) {
         responseText = await res.text();
         if (responseText.includes("#EXTM3U")) {
           isHls = true;
@@ -584,25 +774,31 @@ export default {
         }
       }
 
-      function createResponseHeaders(defaultContentType) {
+      function createResponseHeaders(defaultContentType, isRewrittenText = false) {
         const h = new Headers(res.headers);
+        if (isRewrittenText) {
+          for (const hdr of STRIP_REWRITTEN_HEADERS) h.delete(hdr);
+        } else {
+          h.delete("content-security-policy");
+          h.delete("x-frame-options");
+        }
         for (const [k, v] of Object.entries(corsHeaders)) {
           h.set(k, v);
-        }
-        if (!hasExplicitOrigin) {
-          h.delete("Access-Control-Allow-Credentials");
         }
         if (defaultContentType) {
           h.set("Content-Type", defaultContentType);
         }
         if (typeof res.headers.getSetCookie === "function") {
           const cookies = res.headers.getSetCookie();
-          for (const cookie of cookies) {
-            h.append("Set-Cookie", cookie);
+          if (cookies.length) {
+            h.delete("Set-Cookie");
+            for (const cookie of cookies) h.append("Set-Cookie", cookie);
           }
         }
         return h;
       }
+
+      const cacheStatus = res.headers.get("cf-cache-status");
 
       // CASO A: HLS (.m3u8) CON ADAPTADOR CESBO ASTRA
       if (isHls) {
@@ -611,12 +807,12 @@ export default {
 
         if (request.method === "GET" && res.status === 200) {
           rememberManifest(text, "application/vnd.apple.mpegurl; charset=utf-8");
-          // Solo precalentamos cuando el manifiesto es nuevo (no un HIT de la micro-caché)
-          if (res.headers.get("cf-cache-status") !== "HIT") prefetchSegments(original);
+          if (cacheStatus !== "HIT") prefetchSegments(original);
         }
 
-        const hlsHeaders = createResponseHeaders("application/vnd.apple.mpegurl; charset=utf-8");
+        const hlsHeaders = createResponseHeaders("application/vnd.apple.mpegurl; charset=utf-8", true);
         hlsHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        if (cacheStatus) hlsHeaders.set("X-Proxy-Cache", cacheStatus);
 
         return new Response(text, { status: res.status, headers: hlsHeaders });
       }
@@ -626,6 +822,7 @@ export default {
         const rawDash = responseText !== null ? responseText : await res.text();
         const text = patchDashManifest(rawDash, {
           baseUrl,
+          targetOrigin: finalTarget.origin,
           manifestSearchParams,
           proxyPrefix,
         });
@@ -634,26 +831,24 @@ export default {
           rememberManifest(text, "application/dash+xml; charset=utf-8");
         }
 
-        const dashHeaders = createResponseHeaders("application/dash+xml; charset=utf-8");
+        const dashHeaders = createResponseHeaders("application/dash+xml; charset=utf-8", true);
         dashHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        if (cacheStatus) dashHeaders.set("X-Proxy-Cache", cacheStatus);
 
         return new Response(text, { status: res.status, headers: dashHeaders });
       }
 
-      // CASO C: SEGMENTOS BINARIOS (.ts, .m4s) O STREAM CONTINUO MPEG-TS DIRECTO DE ASTRA
-      const binaryHeaders = createResponseHeaders();
-
-      const cacheStatus = res.headers.get("cf-cache-status");
+      // CASO C: SEGMENTOS BINARIOS (.ts, .m4s, etc.) O STREAM CONTINUO MPEG-TS
+      const binaryHeaders = createResponseHeaders(null, responseText !== null);
       if (cacheStatus) binaryHeaders.set("X-Proxy-Cache", cacheStatus);
 
       if (kind === "stream") {
-        // Stream continuo: jamás cacheable
         binaryHeaders.set("Content-Type", "video/mp2t");
         binaryHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
-      } else if (cleanTarget.endsWith(".ts")) {
+      } else if (finalCleanPath.endsWith(".ts")) {
         binaryHeaders.set("Content-Type", "video/mp2t");
         binaryHeaders.set("Cache-Control", `public, max-age=${SEGMENT_TTL_S}`);
-      } else if (cleanTarget.endsWith(".m4s")) {
+      } else if (finalCleanPath.endsWith(".m4s")) {
         binaryHeaders.set("Content-Type", "video/iso.segment");
         binaryHeaders.set("Cache-Control", `public, max-age=${SEGMENT_TTL_S}`);
       } else if (rawContentType.includes("mp2t") || rawContentType.includes("octet-stream")) {
@@ -661,11 +856,11 @@ export default {
         binaryHeaders.set("Cache-Control", "no-cache, no-store, must-revalidate");
       }
 
-      return new Response(res.body, {
+      const body = responseText !== null ? responseText : res.body;
+      return new Response(body, {
         status: res.status,
         headers: binaryHeaders,
       });
-
     } catch (err) {
       return new Response("Error al procesar stream: " + err.message, {
         status: 500,
